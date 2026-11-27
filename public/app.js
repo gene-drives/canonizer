@@ -1,6 +1,6 @@
 // Canonizer client. Plain JS, no build step.
 const $ = s => document.querySelector(s);
-const MAX_SECONDS = 90;
+const MAX_SECONDS = 180; // 3 minutes per recording
 const state = { me: localStorage.getItem('canon.me') || '', clips: [], users: [], online: new Set(), seen: new Set(JSON.parse(localStorage.getItem('canon.seen') || '[]')) };
 
 // ---------- views ----------
@@ -305,8 +305,8 @@ $('#dub-go').onclick = async () => {
   const t0 = c.currentTime + 0.15; // schedule playback slightly ahead so capture is guaranteed running
   src.start(t0); dub.t0 = t0; dub.recording = true; dub.src = src;
   b.textContent = '■ Stop'; progress(src, dub.orig.length);
-  const limit = dub.orig.length / c.sampleRate * 2 + 5;
-  dub.timer = setInterval(() => { if (c.currentTime - t0 > Math.min(limit, MAX_SECONDS)) finishDub(); }, 250);
+  // Keep recording past the end of the original until Stop (up to the 3-minute cap).
+  dub.timer = setInterval(() => { const s = Math.max(0, c.currentTime - t0); b.textContent = `■ Stop (${fmt(s)})`; if (s > MAX_SECONDS) finishDub(); }, 250);
 };
 function finishDub() {
   clearInterval(dub.timer); try { dub.src.stop(); } catch {}

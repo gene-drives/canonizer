@@ -65,7 +65,7 @@ const cleanName = n => String(n || '').trim().slice(0, 24).replace(/[^\p{L}\p{N}
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
-function readBody(req, limit = 25e6) {
+function readBody(req, limit = 40e6) {
   return new Promise((ok, fail) => {
     const chunks = []; let size = 0;
     req.on('data', c => { size += c.length; if (size > limit) { fail(new Error('too big')); req.destroy(); } else chunks.push(c); });
