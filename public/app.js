@@ -82,6 +82,17 @@ function normalize(samples, target = 0.9, maxGain = 20) {
   if (g > 1.05) for (let i = 0; i < samples.length; i++) samples[i] *= g;
   return samples;
 }
+// Halve upload size: 24 kHz is plenty for voices (phones record at 48 kHz).
+const UPLOAD_RATE = 24000;
+function downsample(samples, from, to = UPLOAD_RATE) {
+  if (from <= to) return { samples, rate: from };
+  const ratio = from / to, out = new Float32Array(Math.floor(samples.length / ratio));
+  for (let i = 0; i < out.length; i++) { // average the source samples each output sample covers (simple low-pass)
+    const a = Math.floor(i * ratio), b = Math.min(samples.length, Math.floor((i + 1) * ratio));
+    let sum = 0; for (let j = a; j < b; j++) sum += samples[j]; out[i] = sum / Math.max(1, b - a);
+  }
+  return { samples: out, rate: to };
+}
 function encodeWav(samples, sr) {
   const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
   const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
@@ -106,7 +117,17 @@ async function loadClip(id) {
 }
 
 // ---------- server ----------
-async function api(path, opts) { const r = await fetch(path, opts); if (!r.ok) throw new Error((await r.json()).error); return r.json(); }
+// Retries while the free server is waking up, and always turns failures into readable messages.
+async function api(path, opts, tries = 4) {
+  let r;
+  try { r = await fetch(path, opts); }
+  catch (e) { if (tries > 1) { await new Promise(ok => setTimeout(ok, 3000)); return api(path, opts, tries - 1); } throw new Error('No connection to the server (' + e.message + ')'); }
+  if ([502, 503, 504].includes(r.status) && tries > 1) { await new Promise(ok => setTimeout(ok, 5000)); return api(path, opts, tries - 1); }
+  const text = await r.text();
+  let body; try { body = JSON.parse(text); } catch { throw new Error(`Server answered ${r.status}: ${text.slice(0, 80)}`); }
+  if (!r.ok) throw new Error(body.error || `Server error ${r.status}`);
+  return body;
+}
 async function refresh() {
   [state.clips, state.users] = await Promise.all([api(`/api/clips?user=${encodeURIComponent(state.me)}`), api('/api/users')]);
   state.users.forEach(u => u.online ? state.online.add(u.name) : state.online.delete(u.name));
@@ -245,7 +266,8 @@ async function upload(asLink) {
   const q = new URLSearchParams({ from: state.me, title: $('#send-title').value, duration: (samples.length / sr).toFixed(1) });
   if (asLink) q.set('link', '1'); else q.set('to', pending.to);
   if (pending.parentClip) { q.set('parent', pending.parentClip.id); q.set('voices', pending.parentClip.voices.join(',')); }
-  const clip = await api('/api/clips?' + q, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: encodeWav(samples, sr) });
+  const small = downsample(samples, sr);
+  const clip = await api('/api/clips?' + q, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: encodeWav(small.samples, small.rate) });
   state.clips.unshift(clip); renderLists(); return clip;
 }
 $('#send-go').onclick = async () => {
@@ -262,7 +284,7 @@ $('#send-link').onclick = async () => {
     $('#link-url').value = link; b.hidden = true; $('#link-ready').hidden = false;
     $('#link-share').hidden = !navigator.share;
     $('#link-share').onclick = () => navigator.share({ title: 'Canonizer', text: `${state.me} sent you a song to sing on 🎤`, url: link }).catch(() => {});
-  } catch (e) { toast('Could not make a link: ' + e.message); b.disabled = false; }
+  } catch (e) { console.error(e); toast('Could not make a link: ' + e.message); b.disabled = false; }
   b.textContent = '🔗 Send as link (Messages, WhatsApp…)';
 };
 $('#link-copy').onclick = async () => {
