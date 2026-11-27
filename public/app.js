@@ -344,12 +344,17 @@ $('#dub-back').onclick = () => { if (dub && dub.recording) { clearInterval(dub.t
 // ---------- boot ----------
 let stopMeters = [];
 async function enter() {
-  $('#me').textContent = state.me; show('v-home'); setupNotifButton(); connectEvents(); await refresh();
+  $('#me').textContent = state.me + ' ▾'; $('#me').hidden = false; show('v-home'); setupNotifButton(); connectEvents(); await refresh();
   const id = new URLSearchParams(location.search).get('clip'); if (id) openDub(id);
 }
 // meters start once audio is live
 const origEnsure = ensureAudio;
 ensureAudio = async (...a) => { const r = await origEnsure(...a); if (!stopMeters.length) stopMeters = [meter($('#meter')), meter($('#meter2'))]; return r; };
+// Tap your name to switch to another one. Notifications on this phone move to the new name.
+$('#me').onclick = () => {
+  if (!confirm(`You're “${state.me}”. Switch to a different name on this phone?`)) return;
+  localStorage.removeItem('canon.me'); localStorage.removeItem('canon.seen'); location.href = '/';
+};
 $('#login-form').onsubmit = async e => {
   e.preventDefault();
   try { const u = await api('/api/login', { method: 'POST', body: JSON.stringify({ name: $('#login-name').value }) }); state.me = u.name; localStorage.setItem('canon.me', u.name); enter(); }
