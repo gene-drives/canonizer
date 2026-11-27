@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: canonizer
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node server.js
+    envVars:
+      - key: VAPID_SECRET
+        generateValue: true
+      - key: VAPID_SUBJECT
+        value: mailto:canonizer@example.com

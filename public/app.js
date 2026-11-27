@@ -1,0 +1,309 @@
+// Canonizer client. Plain JS, no build step.
+const $ = s => document.querySelector(s);
+const MAX_SECONDS = 90;
+const state = { me: localStorage.getItem('canon.me') || '', clips: [], users: [], online: new Set(), seen: new Set(JSON.parse(localStorage.getItem('canon.seen') || '[]')) };
+
+// ---------- views ----------
+function show(id) { document.querySelectorAll('.view').forEach(v => v.hidden = v.id !== id); }
+function toast(text, action, fn) {
+  const t = $('#toast'); t.innerHTML = ''; const s = document.createElement('span'); s.textContent = text; t.append(s);
+  if (action) { const b = document.createElement('button'); b.textContent = action; b.onclick = () => { t.hidden = true; fn(); }; t.append(b); }
+  t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => t.hidden = true, action ? 12000 : 3000);
+}
+const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`; };
+
+// ---------- audio engine ----------
+const audio = { ctx: null, node: null, stream: null, rec: null, listeners: [] };
+async function ensureAudio(headphones = true) {
+  if (!audio.ctx) {
+    audio.ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    await audio.ctx.audioWorklet.addModule('capture-worklet.js');
+  }
+  if (audio.ctx.state === 'suspended') await audio.ctx.resume();
+  if (!audio.stream || audio.headphones !== headphones) {
+    if (audio.stream) audio.stream.getTracks().forEach(t => t.stop());
+    if (audio.src) audio.src.disconnect();
+    // Echo cancellation off with headphones sounds much better; on with speakers keeps the original out of your take.
+    audio.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: !headphones, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
+    audio.headphones = headphones;
+    audio.src = audio.ctx.createMediaStreamSource(audio.stream);
+    if (!audio.node) {
+      audio.node = new AudioWorkletNode(audio.ctx, 'capture');
+      const mute = audio.ctx.createGain(); mute.gain.value = 0;
+      audio.node.connect(mute).connect(audio.ctx.destination);
+      audio.node.port.onmessage = e => {
+        const { frame, level, data } = e.data;
+        audio.listeners.forEach(f => f(level));
+        if (data && audio.rec) audio.rec.blocks.push({ frame, data });
+      };
+    }
+    audio.src.connect(audio.node);
+  }
+  return audio.ctx;
+}
+function startCapture() { audio.rec = { blocks: [] }; audio.node.port.postMessage(true); }
+// Returns the samples captured from `fromTime` (AudioContext seconds) onward.
+function stopCapture(fromTime) {
+  audio.node.port.postMessage(false);
+  const rec = audio.rec; audio.rec = null;
+  const sr = audio.ctx.sampleRate, start = Math.round(fromTime * sr);
+  const total = rec.blocks.reduce((n, b) => n + b.data.length, 0);
+  const out = new Float32Array(total); let len = 0;
+  for (const b of rec.blocks) for (let i = 0; i < b.data.length; i++) if (b.frame + i >= start) out[len++] = b.data[i];
+  return out.subarray(0, len);
+}
+// Round-trip latency estimate: what you hear is late by output latency, and what the mic hears reaches us late by input latency.
+function latencyEstimate() {
+  const c = audio.ctx, track = audio.stream.getAudioTracks()[0];
+  const input = (track.getSettings && track.getSettings().latency) || 0.01;
+  return (c.outputLatency || 0) + (c.baseLatency || 0) + input;
+}
+function meter(canvas) {
+  const g = canvas.getContext('2d'); let lvl = 0;
+  const f = l => { lvl = Math.max(l * 4, lvl * 0.85); g.clearRect(0, 0, 240, 24); g.fillStyle = '#352c4a'; g.fillRect(0, 9, 240, 6); g.fillStyle = lvl > 0.9 ? '#ff5c5c' : '#ff8a5c'; g.fillRect(0, 9, Math.min(1, lvl) * 240, 6); };
+  audio.listeners.push(f); return () => audio.listeners = audio.listeners.filter(x => x !== f);
+}
+function mix(orig, voice, shiftSamples, gOrig, gNew) {
+  const len = Math.max(orig.length, voice.length - shiftSamples);
+  const out = new Float32Array(Math.max(len, 1)); let peak = 0;
+  for (let i = 0; i < out.length; i++) {
+    const j = i + shiftSamples;
+    const v = (orig[i] || 0) * gOrig + (j >= 0 && j < voice.length ? voice[j] : 0) * gNew;
+    out[i] = v; if (Math.abs(v) > peak) peak = Math.abs(v);
+  }
+  if (peak > 0.98) { const k = 0.98 / peak; for (let i = 0; i < out.length; i++) out[i] *= k; }
+  return out;
+}
+function encodeWav(samples, sr) {
+  const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) { const s = Math.max(-1, Math.min(1, samples[i])); v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true); }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+let player = null;
+function play(samples, onEnd) {
+  stopPlay();
+  const c = audio.ctx, b = c.createBuffer(1, samples.length, c.sampleRate); b.copyToChannel(samples, 0);
+  const s = c.createBufferSource(); s.buffer = b; s.connect(c.destination); s.onended = () => { if (player === s) player = null; onEnd && onEnd(); };
+  s.start(); player = s; return s;
+}
+function stopPlay() { if (player) { const p = player; player = null; p.onended = null; try { p.stop(); } catch {} } }
+async function loadClip(id) {
+  const ab = await (await fetch(`/api/clips/${id}/audio`)).arrayBuffer();
+  const b = await audio.ctx.decodeAudioData(ab);
+  return b.getChannelData(0).slice();
+}
+
+// ---------- server ----------
+async function api(path, opts) { const r = await fetch(path, opts); if (!r.ok) throw new Error((await r.json()).error); return r.json(); }
+async function refresh() {
+  [state.clips, state.users] = await Promise.all([api(`/api/clips?user=${encodeURIComponent(state.me)}`), api('/api/users')]);
+  state.users.forEach(u => u.online ? state.online.add(u.name) : state.online.delete(u.name));
+  renderLists();
+}
+function connectEvents() {
+  const es = new EventSource(`/api/events?user=${encodeURIComponent(state.me)}`);
+  es.addEventListener('clip', e => {
+    const clip = JSON.parse(e.data);
+    state.clips.unshift(clip); renderLists();
+    const msg = clip.parent ? `${clip.from} sang on your canon` : `${clip.from} sent you a clip`;
+    toast(msg, 'Sing on it', () => openDub(clip.id));
+    notify(msg, clip);
+  });
+  es.addEventListener('presence', e => { state.online = new Set(JSON.parse(e.data).online); refreshUsers(); });
+}
+async function refreshUsers() { state.users = await api('/api/users'); renderContacts(); }
+
+// ---------- notifications ----------
+let swReg = null;
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(r => swReg = r).catch(() => {});
+navigator.serviceWorker && navigator.serviceWorker.addEventListener('message', e => e.data && e.data.open && openDub(e.data.open));
+const b64uToBytes = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+state.push = false;
+async function subscribePush() {
+  try {
+    const reg = swReg || await navigator.serviceWorker.ready;
+    if (!reg.pushManager) return;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      const { publicKey } = await api('/api/push/key');
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(publicKey) });
+    }
+    await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ user: state.me, subscription: sub.toJSON() }) });
+    state.push = true;
+  } catch (e) { console.warn('push subscribe failed', e); }
+}
+// Fallback when push isn't available: notify from the open (background) tab.
+function notify(body, clip) {
+  if (state.push || !('Notification' in window) || Notification.permission !== 'granted' || !document.hidden) return;
+  const opts = { body: 'Tap to sing on it now', tag: clip.id, icon: 'icon.svg', data: { clip: clip.id, url: `/?clip=${clip.id}` } };
+  if (swReg) swReg.showNotification(body, opts); else new Notification(body, opts).onclick = () => { window.focus(); openDub(clip.id); };
+}
+function setupNotifButton() {
+  const b = $('#notif-btn'), hint = $('#ios-hint');
+  const ios = /iP(hone|ad|od)/.test(navigator.userAgent), standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  hint.hidden = !(ios && !standalone && !('PushManager' in window));
+  if (!('Notification' in window)) return b.hidden = true;
+  if (Notification.permission === 'granted') { b.hidden = true; return subscribePush(); }
+  b.hidden = Notification.permission === 'denied';
+  b.onclick = async () => { if (await Notification.requestPermission() === 'granted') { b.hidden = true; subscribePush(); } };
+}
+
+// ---------- lists ----------
+function li(html) { const l = document.createElement('li'); l.innerHTML = html; return l; }
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function renderLists() {
+  const inbox = $('#inbox'), sent = $('#sent'); inbox.innerHTML = sent.innerHTML = '';
+  const mine = state.clips.filter(c => c.to === state.me), out = state.clips.filter(c => c.from === state.me);
+  if (!mine.length) inbox.append(Object.assign(li('Nothing yet. When someone sends you a clip it shows up here.'), { className: 'empty' }));
+  for (const c of mine) {
+    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> from ${esc(c.from)}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''}: ${esc(c.voices.join(', '))} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="primary">Sing on it</button>`);
+    if (!state.seen.has(c.id)) l.classList.add('new');
+    l.querySelector('button').onclick = () => openDub(c.id);
+    inbox.append(l);
+  }
+  if (!out.length) sent.append(Object.assign(li('Record something and send it.'), { className: 'empty' }));
+  for (const c of out) {
+    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> to ${esc(c.to)}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="ghost">▶</button>`);
+    l.querySelector('button').onclick = async e => { await ensureAudio(); const b = e.target; if (player) { stopPlay(); b.textContent = '▶'; return; } b.textContent = '■'; play(await loadClip(c.id), () => b.textContent = '▶'); };
+    sent.append(l);
+  }
+}
+
+// ---------- record a new clip ----------
+let recTimer = null;
+$('#rec-btn').onclick = async () => {
+  const btn = $('#rec-btn');
+  if (btn.classList.contains('on')) return finishRecording();
+  try { await ensureAudio(true); } catch (e) { return toast('Microphone blocked: ' + e.message); }
+  stopPlay(); startCapture(); btn.classList.add('on');
+  const t0 = audio.ctx.currentTime; btn.t0 = t0;
+  recTimer = setInterval(() => { const s = audio.ctx.currentTime - t0; $('#rec-time').textContent = '● ' + fmt(s); if (s > MAX_SECONDS) finishRecording(); }, 200);
+};
+function finishRecording() {
+  const btn = $('#rec-btn'); clearInterval(recTimer); btn.classList.remove('on'); $('#rec-time').textContent = 'Tap to record';
+  const samples = stopCapture(btn.t0);
+  if (samples.length < audio.ctx.sampleRate * 0.3) return toast('That was too short');
+  openSend({ samples });
+}
+
+// ---------- send screen ----------
+let pending = null; // { samples } or { orig, voice, parent }
+function currentMix() {
+  if (!pending.voice) return pending.samples;
+  const sr = audio.ctx.sampleRate;
+  const shift = Math.round((pending.latency + Number($('#nudge').value) / 1000) * sr);
+  return mix(pending.orig, pending.voice, shift, $('#g-orig').value / 100, $('#g-new').value / 100);
+}
+function openSend(p) {
+  pending = p; pending.to = p.parentClip ? p.parentClip.from : null;
+  $('#mix-controls').hidden = !p.voice;
+  $('#send-heading').textContent = p.voice ? `Your canon with ${p.parentClip.voices.join(', ')}` : 'Send your clip';
+  $('#send-title').value = p.parentClip ? p.parentClip.title || '' : '';
+  $('#nudge').value = 0; $('#nudge-val').textContent = '0 ms';
+  updateDur(); renderContacts(); show('v-send'); refreshUsers();
+}
+function updateDur() { $('#send-dur').textContent = fmt(currentMix().length / audio.ctx.sampleRate); }
+function renderContacts() {
+  if (!pending) return;
+  const ul = $('#contacts'); ul.innerHTML = '';
+  const others = state.users.filter(u => u.name !== state.me);
+  if (!others.length) ul.append(Object.assign(li('No one else has joined yet. Open this app on another phone or browser with a different name.'), { className: 'empty' }));
+  for (const u of others) {
+    const l = li(`<span class="dot ${state.online.has(u.name) ? 'on' : ''}"></span><div class="grow">${esc(u.name)}</div>`);
+    if (pending.to === u.name) l.classList.add('sel');
+    l.onclick = () => { pending.to = u.name; renderContacts(); };
+    ul.append(l);
+  }
+  $('#send-go').disabled = !pending.to;
+  $('#send-go').textContent = pending.to ? `Send to ${pending.to}` : 'Pick someone';
+}
+$('#nudge').oninput = e => { $('#nudge-val').textContent = `${e.target.value} ms`; };
+['#nudge', '#g-orig', '#g-new'].forEach(s => $(s).onchange = () => { updateDur(); if (player) $('#send-play').click(), $('#send-play').click(); });
+$('#send-play').onclick = () => {
+  const b = $('#send-play');
+  if (player) { stopPlay(); b.textContent = '▶ Listen'; return; }
+  b.textContent = '■ Stop'; play(currentMix(), () => b.textContent = '▶ Listen');
+};
+$('#send-cancel').onclick = () => { stopPlay(); pending = null; show('v-home'); };
+$('#send-go').onclick = async () => {
+  stopPlay(); const b = $('#send-go'); b.disabled = true; b.textContent = 'Sending…';
+  const samples = currentMix(), sr = audio.ctx.sampleRate;
+  const q = new URLSearchParams({ from: state.me, to: pending.to, title: $('#send-title').value, duration: (samples.length / sr).toFixed(1) });
+  if (pending.parentClip) q.set('parent', pending.parentClip.id);
+  try {
+    const clip = await api('/api/clips?' + q, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: encodeWav(samples, sr) });
+    state.clips.unshift(clip); renderLists(); toast(`Sent to ${clip.to}`); pending = null; show('v-home');
+  } catch (e) { toast('Send failed: ' + e.message); b.disabled = false; renderContacts(); }
+};
+
+// ---------- overdub ----------
+let dub = null;
+async function openDub(id) {
+  stopPlay();
+  let clip = state.clips.find(c => c.id === id);
+  if (!clip) { await refresh(); clip = state.clips.find(c => c.id === id); }
+  if (!clip) return toast('Clip not found');
+  state.seen.add(id); localStorage.setItem('canon.seen', JSON.stringify([...state.seen])); renderLists();
+  dub = { clip, orig: null }; $('#toast').hidden = true;
+  $('#dub-heading').textContent = `${clip.from} sent ${clip.title ? '“' + clip.title + '”' : 'you a clip'}`;
+  $('#dub-voices').textContent = `${fmt(clip.duration)} · voices so far: ${clip.voices.join(', ')}`;
+  $('#dub-bar').style.width = '0'; $('#dub-go').textContent = '🎤 Sing on it'; $('#dub-listen').textContent = '▶ Listen first';
+  show('v-dub'); history.replaceState(null, '', '/');
+}
+async function dubAudio() { await ensureAudio($('#headphones').checked); if (!dub.orig) dub.orig = await loadClip(dub.clip.id); }
+$('#dub-listen').onclick = async () => {
+  const b = $('#dub-listen');
+  if (player && !dub.recording) { stopPlay(); b.textContent = '▶ Listen first'; return; }
+  try { await dubAudio(); } catch (e) { return toast('Audio problem: ' + e.message); }
+  b.textContent = '■ Stop'; const s = play(dub.orig, () => b.textContent = '▶ Listen first'); progress(s, dub.orig.length);
+};
+function progress(src, len) {
+  const c = audio.ctx, t0 = c.currentTime, dur = len / c.sampleRate;
+  const tick = () => { if (player !== src && !dub.recording) return; $('#dub-bar').style.width = Math.min(100, (c.currentTime - t0) / dur * 100) + '%'; requestAnimationFrame(tick); };
+  tick();
+}
+$('#dub-go').onclick = async () => {
+  const b = $('#dub-go');
+  if (dub.recording) return finishDub();
+  try { await dubAudio(); } catch (e) { return toast('Microphone blocked: ' + e.message); }
+  stopPlay();
+  const c = audio.ctx, buf = c.createBuffer(1, dub.orig.length, c.sampleRate); buf.copyToChannel(dub.orig, 0);
+  const src = c.createBufferSource(); src.buffer = buf; src.connect(c.destination);
+  startCapture();
+  const t0 = c.currentTime + 0.15; // schedule playback slightly ahead so capture is guaranteed running
+  src.start(t0); dub.t0 = t0; dub.recording = true; dub.src = src;
+  b.textContent = '■ Stop'; progress(src, dub.orig.length);
+  const limit = dub.orig.length / c.sampleRate * 2 + 5;
+  dub.timer = setInterval(() => { if (c.currentTime - t0 > Math.min(limit, MAX_SECONDS)) finishDub(); }, 250);
+};
+function finishDub() {
+  clearInterval(dub.timer); try { dub.src.stop(); } catch {}
+  dub.recording = false;
+  const voice = stopCapture(dub.t0);
+  $('#dub-go').textContent = '🎤 Sing on it';
+  openSend({ orig: dub.orig, voice, latency: latencyEstimate(), parentClip: dub.clip });
+}
+$('#dub-back').onclick = () => { if (dub && dub.recording) { clearInterval(dub.timer); try { dub.src.stop(); } catch {} stopCapture(0); dub.recording = false; } stopPlay(); show('v-home'); };
+
+// ---------- boot ----------
+let stopMeters = [];
+async function enter() {
+  $('#me').textContent = state.me; show('v-home'); setupNotifButton(); connectEvents(); await refresh();
+  const id = new URLSearchParams(location.search).get('clip'); if (id) openDub(id);
+}
+// meters start once audio is live
+const origEnsure = ensureAudio;
+ensureAudio = async (...a) => { const r = await origEnsure(...a); if (!stopMeters.length) stopMeters = [meter($('#meter')), meter($('#meter2'))]; return r; };
+$('#login-form').onsubmit = async e => {
+  e.preventDefault();
+  try { const u = await api('/api/login', { method: 'POST', body: JSON.stringify({ name: $('#login-name').value }) }); state.me = u.name; localStorage.setItem('canon.me', u.name); enter(); }
+  catch (err) { toast(err.message); }
+};
+if (state.me) api('/api/login', { method: 'POST', body: JSON.stringify({ name: state.me }) }).then(enter).catch(() => show('v-login'));
+else show('v-login');
+setInterval(renderLists, 60000);

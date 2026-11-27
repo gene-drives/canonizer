@@ -1,0 +1,9 @@
+{
+  "name": "canonizer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Record a voice clip, send it, friends sing over it.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}

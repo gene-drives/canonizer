@@ -1,0 +1,3 @@
+{ "name": "Canonizer", "short_name": "Canonizer", "start_url": "/", "display": "standalone",
+  "background_color": "#16121f", "theme_color": "#16121f",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }] }
