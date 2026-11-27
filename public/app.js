@@ -183,6 +183,29 @@ function setupNotifButton() {
   b.onclick = async () => { if (await Notification.requestPermission() === 'granted') { b.hidden = true; subscribePush(); } };
 }
 
+// ---------- save to phone ----------
+// Opens the iPhone share sheet with the audio file (Save to Files, GarageBand, Messages…), or downloads it on a computer.
+const fileName = c => `Canonizer - ${(c.title || (c.voices || []).join(' + ') || 'clip').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w .,'()+-]/g, '').trim() || 'clip'}.wav`;
+async function shareFile(btn, file) {
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: file.name }); btn.textContent = btn.dataset.label; return; }
+    catch (e) {
+      if (e.name === 'AbortError') { btn.textContent = btn.dataset.label; return; }
+      // iPhone only opens the sheet straight after a tap: the file is ready now, so ask for one more tap.
+      btn.textContent = 'Tap to save'; btn.onclick = () => shareFile(btn, file); return;
+    }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000); btn.textContent = btn.dataset.label;
+}
+async function saveClip(btn, c) {
+  btn.dataset.label = btn.dataset.label || btn.textContent; btn.textContent = '…';
+  try {
+    const r = await fetch(`/api/clips/${c.id}/audio`); if (!r.ok) throw new Error('This clip has expired');
+    await shareFile(btn, new File([await r.blob()], fileName(c), { type: 'audio/wav' }));
+  } catch (e) { btn.textContent = btn.dataset.label; toast('Could not save: ' + e.message); }
+}
+
 // ---------- lists ----------
 function li(html) { const l = document.createElement('li'); l.innerHTML = html; return l; }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -191,15 +214,17 @@ function renderLists() {
   const mine = state.clips.filter(c => c.to === state.me), out = state.clips.filter(c => c.from === state.me);
   if (!mine.length) inbox.append(Object.assign(li('Nothing yet. When someone sends you a clip it shows up here.'), { className: 'empty' }));
   for (const c of mine) {
-    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> from ${esc(c.from)}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''}: ${esc(c.voices.join(', '))} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="primary">Sing on it</button>`);
+    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> from ${esc(c.from)}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''}: ${esc(c.voices.join(', '))} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="ghost save" title="Save to phone">⤓</button><button class="primary">Sing on it</button>`);
     if (!state.seen.has(c.id)) l.classList.add('new');
-    l.querySelector('button').onclick = () => openDub(c.id);
+    l.querySelector('.primary').onclick = () => openDub(c.id);
+    l.querySelector('.save').onclick = e => saveClip(e.currentTarget, c);
     inbox.append(l);
   }
   if (!out.length) sent.append(Object.assign(li('Record something and send it.'), { className: 'empty' }));
   for (const c of out) {
-    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> ${c.to ? 'to ' + esc(c.to) : 'shared as a link'}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="ghost">▶</button>`);
-    l.querySelector('button').onclick = async e => { await ensureAudio(); const b = e.target; if (player) { stopPlay(); b.textContent = '▶'; return; } b.textContent = '■'; play(await loadClip(c.id), () => b.textContent = '▶'); };
+    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> ${c.to ? 'to ' + esc(c.to) : 'shared as a link'}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="ghost save" title="Save to phone">⤓</button><button class="ghost play">▶</button>`);
+    l.querySelector('.save').onclick = e => saveClip(e.currentTarget, c);
+    l.querySelector('.play').onclick = async e => { await ensureAudio(); const b = e.target; if (player) { stopPlay(); b.textContent = '▶'; return; } b.textContent = '■'; play(await loadClip(c.id), () => b.textContent = '▶'); };
     sent.append(l);
   }
 }
@@ -259,6 +284,12 @@ $('#send-play').onclick = () => {
   const b = $('#send-play');
   if (player) { stopPlay(); b.textContent = '▶ Listen'; return; }
   b.textContent = '■ Stop'; play(currentMix(), () => b.textContent = '▶ Listen');
+};
+$('#send-save').onclick = e => {
+  const btn = e.currentTarget; btn.dataset.label = btn.dataset.label || btn.textContent;
+  const small = downsample(currentMix(), audio.ctx.sampleRate);
+  const c = { title: $('#send-title').value, voices: pending.parentClip ? [...pending.parentClip.voices, state.me] : [state.me] };
+  shareFile(btn, new File([encodeWav(small.samples, small.rate)], fileName(c), { type: 'audio/wav' }));
 };
 $('#send-cancel').onclick = () => { stopPlay(); pending = null; show('v-home'); };
 async function upload(asLink) {
