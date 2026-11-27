@@ -109,6 +109,9 @@ http.createServer(async (req, res) => {
       const user = cleanName(url.searchParams.get('user'));
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       res.write('retry: 2000\n\n');
+      if (!user) { res.end(); return; }
+      // An open app re-registers itself, so contacts come back on their own after the server restarts.
+      if (!db.users[user]) { db.users[user] = { name: user, joined: Date.now() }; save(); }
       if (!streams.has(user)) streams.set(user, new Set());
       streams.get(user).add(res);
       broadcastPresence();
@@ -129,7 +132,7 @@ http.createServer(async (req, res) => {
       db.users[from] = db.users[from] || { name: from, joined: Date.now() };
       // Replies always reach the original singer, even if the server forgot them after a restart.
       if (!asLink && !db.users[to] && parent && to) db.users[to] = { name: to, joined: Date.now() };
-      if (!asLink && !db.users[to]) return json(res, 400, { error: 'unknown recipient' });
+      if (!asLink && !db.users[to]) return json(res, 400, { error: `${to} needs to open Canonizer again first (the server restarted and forgot them). Or use Send as link.` });
       const audio = await readBody(req);
       const id = crypto.randomBytes(6).toString('hex');
       fs.writeFileSync(path.join(DATA, 'audio', id + '.wav'), audio);

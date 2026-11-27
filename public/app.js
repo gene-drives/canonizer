@@ -8,7 +8,7 @@ function show(id) { document.querySelectorAll('.view').forEach(v => v.hidden = v
 function toast(text, action, fn) {
   const t = $('#toast'); t.innerHTML = ''; const s = document.createElement('span'); s.textContent = text; t.append(s);
   if (action) { const b = document.createElement('button'); b.textContent = action; b.onclick = () => { t.hidden = true; fn(); }; t.append(b); }
-  t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => t.hidden = true, action ? 12000 : 3000);
+  t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => t.hidden = true, action ? 12000 : text.length > 40 ? 8000 : 3000);
 }
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`; };
@@ -114,6 +114,8 @@ async function refresh() {
 }
 function connectEvents() {
   const es = new EventSource(`/api/events?user=${encodeURIComponent(state.me)}`);
+  // Every (re)connect may follow a server restart that wiped everything: re-register for push and reload lists.
+  es.onopen = () => { if ('Notification' in window && Notification.permission === 'granted') subscribePush(); refresh().catch(() => {}); };
   es.addEventListener('clip', e => {
     const clip = JSON.parse(e.data);
     state.clips.unshift(clip); renderLists();
@@ -249,7 +251,7 @@ async function upload(asLink) {
 $('#send-go').onclick = async () => {
   stopPlay(); const b = $('#send-go'); b.disabled = true; b.textContent = 'Sending…';
   try { const clip = await upload(false); toast(`Sent to ${clip.to}`); pending = null; show('v-home'); }
-  catch (e) { toast('Send failed: ' + e.message); b.disabled = false; renderContacts(); }
+  catch (e) { toast(e.message.includes('Canonizer') ? e.message : 'Send failed: ' + e.message); b.disabled = false; refreshUsers(); }
 };
 // Upload first, then a fresh tap opens the share sheet (iPhone only allows it straight after a tap).
 $('#send-link').onclick = async () => {
@@ -338,3 +340,5 @@ else {
   if (id) api(`/api/clips/${id}`).then(c => { $('#login-lead').textContent = `${c.from} sent you a song to sing on. Type your name to join in.`; $('#login-form button').textContent = 'Sing on it'; }).catch(() => {});
 }
 setInterval(renderLists, 60000);
+// Coming back to the app: refresh contacts and inbox in case the server restarted while we were away.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state.me) refresh().catch(() => {}); });
