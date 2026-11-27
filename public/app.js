@@ -61,7 +61,7 @@ function latencyEstimate() {
 }
 function meter(canvas) {
   const g = canvas.getContext('2d'); let lvl = 0;
-  const f = l => { lvl = Math.max(l * 4, lvl * 0.85); g.clearRect(0, 0, 240, 24); g.fillStyle = '#352c4a'; g.fillRect(0, 9, 240, 6); g.fillStyle = lvl > 0.9 ? '#ff5c5c' : '#ff8a5c'; g.fillRect(0, 9, Math.min(1, lvl) * 240, 6); };
+  const f = l => { const db = l > 0 ? 20 * Math.log10(l) : -100; lvl = Math.max(Math.max(0, (db + 60) / 60), lvl * 0.85); g.clearRect(0, 0, 240, 24); g.fillStyle = '#352c4a'; g.fillRect(0, 9, 240, 6); g.fillStyle = lvl > 0.9 ? '#ff5c5c' : '#ff8a5c'; g.fillRect(0, 9, Math.min(1, lvl) * 240, 6); };
   audio.listeners.push(f); return () => audio.listeners = audio.listeners.filter(x => x !== f);
 }
 function mix(orig, voice, shiftSamples, gOrig, gNew) {
@@ -74,6 +74,13 @@ function mix(orig, voice, shiftSamples, gOrig, gNew) {
   }
   if (peak > 0.98) { const k = 0.98 / peak; for (let i = 0; i < out.length; i++) out[i] *= k; }
   return out;
+}
+// Phones record quietly with auto-gain off, so bring every take up to a healthy level.
+function normalize(samples, target = 0.9, maxGain = 20) {
+  let peak = 0; for (let i = 0; i < samples.length; i++) { const a = Math.abs(samples[i]); if (a > peak) peak = a; }
+  const g = peak > 0 ? Math.min(maxGain, target / peak) : 1;
+  if (g > 1.05) for (let i = 0; i < samples.length; i++) samples[i] *= g;
+  return samples;
 }
 function encodeWav(samples, sr) {
   const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
@@ -186,7 +193,7 @@ $('#rec-btn').onclick = async () => {
 };
 function finishRecording() {
   const btn = $('#rec-btn'); clearInterval(recTimer); btn.classList.remove('on'); $('#rec-time').textContent = 'Tap to record';
-  const samples = stopCapture(btn.t0);
+  const samples = normalize(stopCapture(btn.t0));
   if (samples.length < audio.ctx.sampleRate * 0.3) return toast('That was too short');
   openSend({ samples });
 }
@@ -284,7 +291,7 @@ $('#dub-go').onclick = async () => {
 function finishDub() {
   clearInterval(dub.timer); try { dub.src.stop(); } catch {}
   dub.recording = false;
-  const voice = stopCapture(dub.t0);
+  const voice = normalize(stopCapture(dub.t0));
   $('#dub-go').textContent = '🎤 Sing on it';
   openSend({ orig: dub.orig, voice, latency: latencyEstimate(), parentClip: dub.clip });
 }
