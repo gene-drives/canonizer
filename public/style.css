@@ -36,3 +36,5 @@ label input[type=range] { flex:1; accent-color:var(--accent); }
 #dub-bar { height:100%; width:0; background:linear-gradient(90deg,var(--accent2),var(--accent)); }
 #toast { position:fixed; left:16px; right:16px; bottom:max(16px, env(safe-area-inset-bottom)); max-width:488px; margin:0 auto; background:var(--accent2); color:#1b1022; padding:14px 16px; border-radius:14px; font-weight:600; display:flex; gap:10px; align-items:center; box-shadow:0 10px 30px rgba(0,0,0,.4); }
 #toast span { flex:1; } #toast button { background:#1b1022; color:var(--text); padding:8px 12px; }
+.wide { width:100%; }
+#link-box { margin-top:20px; border-top:1px solid var(--line); padding-top:4px; }

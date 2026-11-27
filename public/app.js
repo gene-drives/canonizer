@@ -175,7 +175,7 @@ function renderLists() {
   }
   if (!out.length) sent.append(Object.assign(li('Record something and send it.'), { className: 'empty' }));
   for (const c of out) {
-    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> to ${esc(c.to)}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="ghost">▶</button>`);
+    const l = li(`<div class="grow"><b>${esc(c.title || (c.parent ? 'Canon' : 'Clip'))}</b> ${c.to ? 'to ' + esc(c.to) : 'shared as a link'}<small>${c.voices.length} voice${c.voices.length > 1 ? 's' : ''} · ${fmt(c.duration)} · ${ago(c.createdAt)}</small></div><button class="ghost">▶</button>`);
     l.querySelector('button').onclick = async e => { await ensureAudio(); const b = e.target; if (player) { stopPlay(); b.textContent = '▶'; return; } b.textContent = '■'; play(await loadClip(c.id), () => b.textContent = '▶'); };
     sent.append(l);
   }
@@ -212,6 +212,7 @@ function openSend(p) {
   $('#send-heading').textContent = p.voice ? `Your canon with ${p.parentClip.voices.join(', ')}` : 'Send your clip';
   $('#send-title').value = p.parentClip ? p.parentClip.title || '' : '';
   $('#nudge').value = 0; $('#nudge-val').textContent = '0 ms';
+  $('#link-ready').hidden = true; $('#send-link').hidden = false; $('#send-link').disabled = false;
   updateDur(); renderContacts(); show('v-send'); refreshUsers();
 }
 function updateDur() { $('#send-dur').textContent = fmt(currentMix().length / audio.ctx.sampleRate); }
@@ -219,7 +220,7 @@ function renderContacts() {
   if (!pending) return;
   const ul = $('#contacts'); ul.innerHTML = '';
   const others = state.users.filter(u => u.name !== state.me);
-  if (!others.length) ul.append(Object.assign(li('No one else has joined yet. Open this app on another phone or browser with a different name.'), { className: 'empty' }));
+  if (!others.length) ul.append(Object.assign(li('No one else has joined yet. Use Send as link below to invite someone.'), { className: 'empty' }));
   for (const u of others) {
     const l = li(`<span class="dot ${state.online.has(u.name) ? 'on' : ''}"></span><div class="grow">${esc(u.name)}</div>`);
     if (pending.to === u.name) l.classList.add('sel');
@@ -237,27 +238,46 @@ $('#send-play').onclick = () => {
   b.textContent = '■ Stop'; play(currentMix(), () => b.textContent = '▶ Listen');
 };
 $('#send-cancel').onclick = () => { stopPlay(); pending = null; show('v-home'); };
+async function upload(asLink) {
+  const samples = currentMix(), sr = audio.ctx.sampleRate;
+  const q = new URLSearchParams({ from: state.me, title: $('#send-title').value, duration: (samples.length / sr).toFixed(1) });
+  if (asLink) q.set('link', '1'); else q.set('to', pending.to);
+  if (pending.parentClip) { q.set('parent', pending.parentClip.id); q.set('voices', pending.parentClip.voices.join(',')); }
+  const clip = await api('/api/clips?' + q, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: encodeWav(samples, sr) });
+  state.clips.unshift(clip); renderLists(); return clip;
+}
 $('#send-go').onclick = async () => {
   stopPlay(); const b = $('#send-go'); b.disabled = true; b.textContent = 'Sending…';
-  const samples = currentMix(), sr = audio.ctx.sampleRate;
-  const q = new URLSearchParams({ from: state.me, to: pending.to, title: $('#send-title').value, duration: (samples.length / sr).toFixed(1) });
-  if (pending.parentClip) q.set('parent', pending.parentClip.id);
-  try {
-    const clip = await api('/api/clips?' + q, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: encodeWav(samples, sr) });
-    state.clips.unshift(clip); renderLists(); toast(`Sent to ${clip.to}`); pending = null; show('v-home');
-  } catch (e) { toast('Send failed: ' + e.message); b.disabled = false; renderContacts(); }
+  try { const clip = await upload(false); toast(`Sent to ${clip.to}`); pending = null; show('v-home'); }
+  catch (e) { toast('Send failed: ' + e.message); b.disabled = false; renderContacts(); }
 };
+// Upload first, then a fresh tap opens the share sheet (iPhone only allows it straight after a tap).
+$('#send-link').onclick = async () => {
+  stopPlay(); const b = $('#send-link'); b.disabled = true; b.textContent = 'Preparing link…';
+  try {
+    const clip = await upload(true);
+    const link = `${location.origin}/?clip=${clip.id}`;
+    $('#link-url').value = link; b.hidden = true; $('#link-ready').hidden = false;
+    $('#link-share').hidden = !navigator.share;
+    $('#link-share').onclick = () => navigator.share({ title: 'Canonizer', text: `${state.me} sent you a song to sing on 🎤`, url: link }).catch(() => {});
+  } catch (e) { toast('Could not make a link: ' + e.message); b.disabled = false; }
+  b.textContent = '🔗 Send as link (Messages, WhatsApp…)';
+};
+$('#link-copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('#link-url').value); toast('Link copied'); }
+  catch { $('#link-url').select(); document.execCommand('copy'); toast('Link copied'); }
+};
+$('#link-done').onclick = () => { pending = null; show('v-home'); };
 
 // ---------- overdub ----------
 let dub = null;
 async function openDub(id) {
   stopPlay();
   let clip = state.clips.find(c => c.id === id);
-  if (!clip) { await refresh(); clip = state.clips.find(c => c.id === id); }
-  if (!clip) return toast('Clip not found');
+  if (!clip) { try { clip = await api(`/api/clips/${id}`); } catch (e) { history.replaceState(null, '', '/'); return toast(e.message || 'Clip not found'); } }
   state.seen.add(id); localStorage.setItem('canon.seen', JSON.stringify([...state.seen])); renderLists();
   dub = { clip, orig: null }; $('#toast').hidden = true;
-  $('#dub-heading').textContent = `${clip.from} sent ${clip.title ? '“' + clip.title + '”' : 'you a clip'}`;
+  $('#dub-heading').textContent = clip.from === state.me ? `Your clip${clip.title ? ' “' + clip.title + '”' : ''}` : `${clip.from} sent ${clip.title ? '“' + clip.title + '”' : 'you a clip'}`;
   $('#dub-voices').textContent = `${fmt(clip.duration)} · voices so far: ${clip.voices.join(', ')}`;
   $('#dub-bar').style.width = '0'; $('#dub-go').textContent = '🎤 Sing on it'; $('#dub-listen').textContent = '▶ Listen first';
   show('v-dub'); history.replaceState(null, '', '/');
@@ -312,5 +332,9 @@ $('#login-form').onsubmit = async e => {
   catch (err) { toast(err.message); }
 };
 if (state.me) api('/api/login', { method: 'POST', body: JSON.stringify({ name: state.me }) }).then(enter).catch(() => show('v-login'));
-else show('v-login');
+else {
+  show('v-login');
+  const id = new URLSearchParams(location.search).get('clip');
+  if (id) api(`/api/clips/${id}`).then(c => { $('#login-lead').textContent = `${c.from} sent you a song to sing on. Type your name to join in.`; $('#login-form button').textContent = 'Sing on it'; }).catch(() => {});
+}
 setInterval(renderLists, 60000);

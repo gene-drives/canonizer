@@ -15,7 +15,7 @@
 <main>
   <!-- Login -->
   <section id="v-login" class="view">
-    <p class="lead">Record a line. Send it to a friend. They sing over it, and it comes back as a canon.</p>
+    <p class="lead" id="login-lead">Record a line. Send it to a friend. They sing over it, and it comes back as a canon.</p>
     <form id="login-form">
       <input id="login-name" placeholder="Your name" autocomplete="name" maxlength="24" required>
       <button class="primary">Start</button>
@@ -53,6 +53,16 @@
     <div class="row">
       <button id="send-cancel" class="ghost">Discard</button>
       <button id="send-go" class="primary" disabled>Send</button>
+    </div>
+    <div id="link-box">
+      <h3>Or send it to anyone</h3>
+      <button id="send-link" class="ghost wide">🔗 Send as link (Messages, WhatsApp…)</button>
+      <div id="link-ready" hidden>
+        <p class="hint">Your clip is ready. Share the link, and whoever opens it can sing on it straight away.</p>
+        <div class="row"><button id="link-share" class="primary">Share link</button><button id="link-copy" class="ghost">Copy</button></div>
+        <input id="link-url" readonly>
+        <button id="link-done" class="ghost wide">Done</button>
+      </div>
     </div>
   </section>
 

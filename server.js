@@ -124,24 +124,32 @@ http.createServer(async (req, res) => {
       const from = cleanName(url.searchParams.get('from'));
       const to = cleanName(url.searchParams.get('to'));
       const parent = url.searchParams.get('parent') || null;
-      if (!from || !db.users[to]) return json(res, 400, { error: 'unknown recipient' });
+      const asLink = url.searchParams.get('link') === '1'; // no recipient: shared as a link instead
+      if (!from) return json(res, 400, { error: 'name required' });
+      db.users[from] = db.users[from] || { name: from, joined: Date.now() };
+      // Replies always reach the original singer, even if the server forgot them after a restart.
+      if (!asLink && !db.users[to] && parent && to) db.users[to] = { name: to, joined: Date.now() };
+      if (!asLink && !db.users[to]) return json(res, 400, { error: 'unknown recipient' });
       const audio = await readBody(req);
       const id = crypto.randomBytes(6).toString('hex');
       fs.writeFileSync(path.join(DATA, 'audio', id + '.wav'), audio);
       const par = parent && db.clips.find(c => c.id === parent);
       const clip = {
-        id, from, to, parent: par ? par.id : null,
-        voices: par ? [...par.voices, from] : [from],
+        id, from, to: asLink ? null : to, parent: par ? par.id : parent,
+        voices: par ? [...par.voices, from] : parent ? [...(url.searchParams.get('voices') || '').split(',').map(cleanName).filter(Boolean), from] : [from],
         title: (url.searchParams.get('title') || '').slice(0, 60),
         duration: Number(url.searchParams.get('duration')) || 0,
         createdAt: Date.now(),
       };
       db.clips.push(clip); save();
-      push(to, 'clip', clip);
-      sendPush(to);
+      if (!asLink) { push(to, 'clip', clip); sendPush(to); }
       return json(res, 200, clip);
     }
     let m;
+    if ((m = p.match(/^\/api\/clips\/([0-9a-f]+)$/))) {
+      const clip = db.clips.find(c => c.id === m[1]);
+      return clip ? json(res, 200, clip) : json(res, 404, { error: 'This clip has expired' });
+    }
     if ((m = p.match(/^\/api\/clips\/([0-9a-f]+)\/audio$/))) {
       const f = path.join(DATA, 'audio', m[1] + '.wav');
       if (!fs.existsSync(f)) return json(res, 404, { error: 'not found' });
